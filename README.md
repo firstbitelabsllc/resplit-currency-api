@@ -1,131 +1,68 @@
 # Resplit Currency API
 
-Daily FX rates for 160+ fiat currencies, served as static JSON on Cloudflare Pages plus a dedicated Cloudflare Worker for canonical quote/history endpoints.
+Daily FX rates for **166 fiat currencies** (per live `meta.json`), served as precomputed static JSON on Cloudflare Pages with a dedicated Cloudflare Worker for canonical `quote`, `history`, and `coverage` endpoints.
 
-Forked from [fawazahmed0/exchange-api](https://github.com/fawazahmed0/exchange-api) and simplified for [Resplit](https://apps.apple.com/app/resplit/id6504840449).
+Forked from [fawazahmed0/exchange-api](https://github.com/fawazahmed0/exchange-api) under the [existing license](LICENSE) and adapted for [Resplit](https://apps.apple.com/app/resplit/id6504840449).
 
-## How it works
+> **Repository status:** Active development and the live scheduled FX publisher now run from the Resplit monorepo (`services/currency`). The stale OCR, sideload, and App Attest service copies were removed from this public `HEAD` (preserved in git history) so this repository stays focused on the public FX static spine, Go FX publisher (`cmd/fx-publish`, `internal/fx`), Worker (`worker/`), and [OpenAPI spec](openapi/openapi.yaml).
 
-1. GitHub Actions runs twice per UTC day: once at 00:00 UTC and again at 03:00 UTC after the upstream usually settles
-2. Fetches latest rates from [open.er-api.com](https://open.er-api.com) (free, no API key)
-3. Saves today's snapshot to `snapshot-archive/` (committed to repo for durability)
-4. Reads historical snapshots from local archive first, network fallback only if missing
-5. Generates latest/history artifacts plus immutable archive manifests/year payloads
-6. Commits the archive back to the repo, then deploys to Cloudflare Pages + GitHub Pages
-7. Deploys the FX Worker that serves canonical `quote`, `history`, and `coverage`
+## Architecture: Static-First Spine and Blast-Radius Split
 
-## URL structure
+The product's hot path is read-heavy: clients requesting `/latest/{code}.json` and historical windows across 166 currencies. The system separates zero-compute static reads from stateful or secret-holding services (see [README-gcp.md](README-gcp.md) for the full GCP/Go design):
 
-**latest (one file per base currency):**
-```
+- **Static-first read spine (zero compute on reads):** A daily publish job writes one precomputed JSON file per base currency plus immutable archive manifests and per-year payloads. CDN edge caches serve reads directly; clients compute cross-rates locally (`to/from` against a common base, matching the Worker's `computeCrossRate`).
+- **Isolated publisher with 2-of-3 quorum and freshness gate:** The Go publisher (`cmd/fx-publish`, `internal/fx`) reconciles upstream rate sources and refuses to promote a failed quorum, leaving the last-good static snapshot intact so reads never see partial or corrupted updates.
+- **Canonical edge Worker (`fx.resplit.app`):** Thin `quote`, `history`, and `coverage` endpoints layered over the static archive artifacts, mirrored on Vercel routes so mobile clients can fail over without changing request semantics.
+- **Blast-radius isolation:** Secret-holding services (OCR, device attestation, and photo sideload) are isolated in the Resplit monorepo so an abuse spike or outage in those paths cannot take down FX reads.
+
+| Layer | Surface | Holds | Failure Blast Radius |
+| --- | --- | --- | --- |
+| **FX static read** | Cloudflare Pages / GCS + CDN | Public precomputed JSON | None (static) |
+| **FX canonical API** | Cloudflare Worker (`fx.resplit.app`) | No secrets, no device state | Falls back to mirror or static JSON |
+| **FX publisher** | Scheduled publish job (`cmd/fx-publish` / `currscript.js`) | Upstream fetch + quorum/freshness gate | Stale rates at worst; last-good stays live |
+
+## Live Evidence and API Contract
+
+- **Live currency count:** `166` currencies verified in `https://resplit-currency-api.pages.dev/meta.json`.
+- **Snapshot archive coverage:** `396` committed daily snapshots in `snapshot-archive/` spanning `2025-09-13` through `2026-10-17` (retained in this repo; subsequent daily publishes run from the Resplit monorepo).
+- **OpenAPI specification:** [`openapi/openapi.yaml`](openapi/openapi.yaml).
+
+### Public Static Endpoints
+
+```text
 https://resplit-currency-api.pages.dev/latest/{code}.json
-```
-
-**history (30-day window, one file per base currency):**
-```
 https://resplit-currency-api.pages.dev/history/30d/{code}.json
-```
-
-**metadata and snapshot seed:**
-```
 https://resplit-currency-api.pages.dev/meta.json
 https://resplit-currency-api.pages.dev/snapshots/base-rates.json
 https://resplit-currency-api.pages.dev/archive-manifest.json
 https://resplit-currency-api.pages.dev/archive-years/2026.json
 ```
 
-**canonical FX Worker:**
-```
-https://fx.resplit.app/quote?from=AED&to=USD&date=2026-02-27
-https://fx.resplit.app/history?from=AED&to=USD&start=2026-02-18&end=2026-02-27
-https://fx.resplit.app/coverage?from=AED&to=USD&anchorDate=2026-02-27&days=30
-```
+GitHub Pages fallback:
 
-**contract mirrors (same response shape, fallback hosts):**
-```
-https://www.resplit.app/api/fx/quote?from=AED&to=USD&date=2026-02-27
-https://www.resplit.app/api/fx/history?from=AED&to=USD&start=2026-02-18&end=2026-02-27
-https://www.resplit.app/api/fx/coverage?from=AED&to=USD&anchorDate=2026-02-27&days=30
-
-https://staging.resplit.app/api/fx/quote?from=AED&to=USD&date=2026-02-27
-```
-
-**GitHub Pages fallback:**
-```
+```text
 https://firstbitelabsllc.github.io/resplit-currency-api/latest/{code}.json
 ```
 
-## Canonical contract
+### Canonical FX Worker Endpoints
 
-The canonical FX contract is host-agnostic:
+Primary (`https://fx.resplit.app`) and contract mirrors (`https://www.resplit.app/api/fx`, `https://staging.resplit.app/api/fx`):
 
-- Primary: `https://fx.resplit.app/{quote|history|coverage}`
-- Production mirror: `https://www.resplit.app/api/fx/{quote|history|coverage}`
-- Staging mirror: `https://staging.resplit.app/api/fx/{quote|history|coverage}`
-
-The Worker is the operational primary. The Vercel routes mirror the same contract so iOS can fall
-back without changing request semantics. Static Pages/GitHub artifacts are data sources and
-last-resort fallbacks, not the client-facing contract.
-
-### `GET /quote`
-
-Query:
-`from={CCY}&to={CCY}&date={YYYY-MM-DD}`
-
-Response:
-- `from`, `to`
-- `requestedDate`
-- `resolvedDate`
-- `rate`
-- `resolutionKind`: `exact` | `prior_day_fallback` | `today_fallback`
-- `warning`
-
-Headers:
-- `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400`
-- `x-request-id`
-
-### `GET /history`
-
-Query:
-`from={CCY}&to={CCY}&start={YYYY-MM-DD}&end={YYYY-MM-DD}`
-
-Response:
-- `from`, `to`, `start`, `end`
-- `points[]`: `{ date, rate }`
-- `coverage`: `requestedDays`, `availableDays`, `missingDayCount`, `returnedRange`,
-  `archiveLatestDate`, `archiveGapCount`
-
-Headers:
-- `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400`
-- `x-request-id`
-
-### `GET /coverage`
-
-Query:
-`from={CCY}&to={CCY}&anchorDate={YYYY-MM-DD}&days={N}`
-
-Response:
-- `quote` and `historyCoverage` snapshots for the requested window
-- `freshness`: lag-versus-anchor fields used to detect stale Worker/CDN data
-- `mismatchCount`
-- `signals`
-
-Headers:
-- `Cache-Control: no-store`
-- `x-request-id`
-
-### `GET /cron/fx-canary`
-
-Auth:
-- `Authorization: Bearer $CRON_SECRET`
-
-Purpose:
-- runs representative `quote` + `history` + `coverage` probes against the retained archive window
-- emits Sentry check-ins/incidents; the Worker also runs it itself daily at 13:00 UTC through its cron trigger (no `CRON_SECRET` needed for that path)
-
-## Examples
-
+```text
+GET /quote?from=AED&to=USD&date=2026-02-27
+GET /history?from=AED&to=USD&start=2026-02-18&end=2026-02-27
+GET /coverage?from=AED&to=USD&anchorDate=2026-02-27&days=30
+GET /health
 ```
+
+- `/quote` returns `from`, `to`, `requestedDate`, `resolvedDate`, `rate`, `resolutionKind` (`exact` | `prior_day_fallback` | `today_fallback`), and `warning`, cached with `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400`.
+- `/history` returns `points[]` (`{ date, rate }`) plus `coverage` (`requestedDays`, `availableDays`, `missingDayCount`, `returnedRange`, `archiveLatestDate`, `archiveGapCount`).
+- `/coverage` returns `quote`, `historyCoverage`, `freshness`, `mismatchCount`, and `signals` with `Cache-Control: no-store`.
+- `/cron/fx-canary` (or the Worker's built-in `0 13 * * *` UTC cron trigger) runs representative `quote`, `history`, and `coverage` probes against the retained archive window.
+
+### Example Response
+
+```text
 GET https://resplit-currency-api.pages.dev/latest/aed.json
 ```
 
@@ -136,74 +73,42 @@ GET https://resplit-currency-api.pages.dev/latest/aed.json
   "rates": {
     "usd": 0.27229408,
     "eur": 0.25165782,
-    "myr": 1.17830000,
-    ...
+    "myr": 1.17830000
   }
 }
 ```
 
-## Secrets required
-
-| Secret | Description |
-|--------|-------------|
-| `CLOUDFLARE_API_TOKEN` | Cloudflare API token with Pages edit permission |
-| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID |
-| `SENTRY_CURRENCY_API_DSN` | Preferred DSN when you provision a dedicated currency-api Sentry project; otherwise the workflow can fall back to `SENTRY_DSN` |
-| `SENTRY_DSN` | Optional shared fallback DSN if a dedicated project is not configured |
-| `CRON_SECRET` | Optional secret for the Worker canary route |
-
-`GITHUB_TOKEN` is provided automatically. Also used to push snapshot archive commits.
-
-## Observability
-
-The [Resplit FX — Observability dashboard](https://firstbitelabs.grafana.net/d/resplit-fx-observability/resplit-fx-e28094-observability) is both the canonical Grafana Cloud view for this repo's metrics, logs, traces, uptime, and alerting and the operator entrypoint for Resplit. Its header links open the iOS PostHog product views, iOS Sentry issues/releases/logs, the Worker fleet view, and the Grafana index.
-
-The boundary matters: the panels on that dashboard are **FX Worker telemetry only**. iOS product behavior remains in PostHog, while iOS crashes, errors, releases, and logs remain in Sentry. A quiet FX panel or a zero PostHog exception tile is not evidence that the iOS app is healthy. The live dashboard definition is checked in at `grafana/dashboards/resplit-fx-observability.json`; provider delivery and freshness still require a live readback.
-
-- `scripts/sentry-monitoring.js` initializes `@sentry/node` with surface, environment, and release metadata for the publisher workflow.
-- `scripts/sentry-checkin.js` emits cron monitor check-ins for the scheduled daily publish workflow only, so manual `workflow_dispatch` reruns do not create false missed/failure incidents on the daily monitor.
-- `worker/src/monitoring.mjs` initializes `@sentry/cloudflare` for the Worker runtime and tags events with `runtime=worker`.
-- `currscript.js`, `scripts/validate-package.js`, and `scripts/smoke-check-deploy.js` all run through the monitored wrapper and report grouped failures.
-- The GitHub Actions workflow prefers `SENTRY_CURRENCY_API_DSN`, falls back to shared `SENTRY_DSN`, and syncs the chosen DSN into the Worker runtime secret `SENTRY_DSN`.
-
-Current coverage:
-
-- grouped issue capture for publish, validation, deploy, and smoke-check failures
-- grouped issue capture for Worker route and coverage failures
-- structured Sentry logs for monitoring signals
-- release and environment tagging
-- dependency-free Worker liveness at `/health` for GET/HEAD probes
-- cron monitor check-ins for the daily publish job, plus Worker canary check-ins from the built-in `0 13 * * *` (13:00 UTC) cron trigger in `wrangler.jsonc`, or a manual `/cron/fx-canary` probe
-
-This is not identical to `resplit-web` in implementation because this repo is a Node cron publisher, not a browser/server app. It is equivalent in intent: release/environment tagging, error capture, structured logs, and runtime health monitoring.
-
-## Local development
+## Local Verification
 
 ```bash
-npm ci
-npm run check
-# Generates package/, validates unversioned artifact integrity, and runs unit tests
+# Go FX publisher and reconciliation tests
+go vet ./...
+go test -race -count=1 ./...
 
-npm run audit:backfill-sources -- --from 2026-05-12 --to 2026-05-23
-# Read-only: verifies whether any complete single historical source can safely backfill archive gaps
+# Node / Cloudflare Worker contract and sanity tests
+npm ci
+npm test
+```
+
+Additional local scripts:
+
+```bash
+npm run check
+# Generates package/, validates artifact integrity, and runs unit tests
 
 npm run backfill:history -- --from 2026-05-12 --to 2026-05-23 --reference snapshot-archive/2026-05-24.json
 # Dry-run: builds complete missing snapshots from the approved source/derivation contract
 ```
 
-If you want to deploy locally with wrangler, copy `.env.example` to `.env.local` and fill values.
-If you want local Sentry events while running scripts manually, set `SENTRY_CURRENCY_API_DSN` or `SENTRY_DSN`.
-`npm run smoke:deploy` now defaults its Worker probe to `https://fx.resplit.app`; set
-`FX_WORKER_BASE_URL` to point at an alternate host or `SKIP_WORKER_SMOKE_CHECK=1` only when you
-intentionally need to bypass the canonical Worker check.
-Worker smoke also probes `/health` so liveness regressions fail the deploy gate before release
-automation treats the Worker as watchable.
-By default, deploy smoke expects the current UTC publish date. Set `EXPECTED_DATE=yyyy-mm-dd` for
-workflow-pinned checks, or `ALLOW_STALE_DEPLOY_SMOKE=1` only when diagnosing an intentionally stale
-deployment.
-During recovery from archive gaps, deploy smoke warns through `history_range_incomplete` /
-`archive_gap_detected` only when latest data and Worker quote resolution are current and exact.
+## Backfill Contract
 
-The committed snapshot archive now retains a rolling 400-day span (~13 months, so year-old receipts still resolve historical rates). Days already pruned under the previous 365-day policy cannot be resurrected from the local archive; the window grows forward one day per publish until it spans 400 days, and any older backfill must come from the dated Cloudflare branch deployments (`buildSnapshotWindow`'s network fallback) or the audited backfill contract below. Small archive gaps are tolerated and surfaced through `archive-manifest.json` / the coverage route rather than silently papered over. Before backfilling an archive gap, run `npm run audit:backfill-sources` and require at least one complete single-source candidate for every missing date; do not merge partial providers just to clear canary pairs.
+The committed snapshot archive retains a rolling 400-day span so year-old receipts still resolve historical rates. Small archive gaps are surfaced through `archive-manifest.json` and `/coverage` rather than silently papered over. The safe backfill contract uses `fxapi-pair-history` plus explicit 1:1 peg derivations (`fok<-dkk`, `kid<-aud`, `tvd<-aud`) only when the local code is omitted and the anchor currency is present; independent market rates are never synthesized.
 
-The current safe backfill contract is `fxapi-pair-history` plus explicit one-to-one derivations for `fok<-dkk`, `kid<-aud`, and `tvd<-aud`. The derivations are only applied when the source omits the local currency code and the anchor currency is present; they never synthesize independent market rates such as `ssp` or `zwg`.
+## Observability
+
+- Worker runtime monitoring (`worker/src/monitoring.mjs`) and publisher wrappers (`scripts/sentry-monitoring.js`, `scripts/sentry-checkin.js`) capture grouped errors, structured logs, and daily canary check-ins.
+- Grafana dashboard definition: `grafana/dashboards/resplit-fx-observability.json` (FX Worker telemetry only).
+
+## License and Attribution
+
+Originally forked from [fawazahmed0/exchange-api](https://github.com/fawazahmed0/exchange-api). See [LICENSE](LICENSE) for full terms.
