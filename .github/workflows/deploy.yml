@@ -1,28 +1,18 @@
 name: Deploy (GCP / Cloud Run)
 
-# Manual, keyless deployment for the two existing Go runtime targets:
-#   - Cloud Run service: ocr
-#   - dormant Cloud Run job: fx-publish (immutable image + Grafana OTLP contract; this does not run it)
-# Sideload has no live service and is deliberately excluded.
+# Manual, keyless update of the dormant fx-publish Cloud Run job (immutable image
+# + Grafana OTLP contract; this does not run it). OCR and sideload deploy from
+# the Resplit monorepo, which holds their source.
 
 on:
   workflow_dispatch:
-    inputs:
-      target:
-        description: Existing runtime target to update by immutable digest
-        required: true
-        type: choice
-        options:
-          - ocr
-          - fx-publish
 
 permissions:
   contents: read
   id-token: write
 
 concurrency:
-  # Both dispatch targets mutate the same production control plane. A fixed
-  # group prevents two refs (or OCR + publisher) racing rollback state.
+  # A fixed group prevents two refs racing rollback state.
   group: resplit-fx-production-deploy
   cancel-in-progress: false
 
@@ -35,7 +25,6 @@ jobs:
       PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
       REGION: ${{ vars.GCP_REGION }}
       REPO: resplit-fx
-      OCR_SERVICE: ocr
       FX_PUBLISH_JOB: fx-publish
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -72,28 +61,13 @@ jobs:
           REGISTRY="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}"
           {
             echo "registry=${REGISTRY}"
-            echo "ocr=${REGISTRY}/ocr:${GITHUB_SHA}"
             echo "fx_publish=${REGISTRY}/fx-publish:${GITHUB_SHA}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
-      - name: Build + push ocr image
-        if: inputs.target == 'ocr'
-        id: build_ocr
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: Dockerfile.ocr
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.img.outputs.ocr }}
-          cache-from: type=gha,scope=ocr
-          cache-to: type=gha,scope=ocr,mode=max
-
       - name: Build + push fx-publish image
-        if: inputs.target == 'fx-publish'
         id: build_fx_publish
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
@@ -110,31 +84,9 @@ jobs:
         run: |
           set -euo pipefail
           REGISTRY="${{ steps.img.outputs.registry }}"
-          if [[ "${{ inputs.target }}" == "ocr" ]]; then
-            echo "ocr=${REGISTRY}/ocr@${{ steps.build_ocr.outputs.digest }}"
-          else
-            echo "fx_publish=${REGISTRY}/fx-publish@${{ steps.build_fx_publish.outputs.digest }}"
-          fi >> "$GITHUB_OUTPUT"
-
-      - name: Verify built OCR runtime
-        if: inputs.target == 'ocr'
-        env:
-          OCR_IMAGE: ${{ steps.immutable_images.outputs.ocr }}
-        run: |
-          set -euo pipefail
-          docker pull "$OCR_IMAGE"
-          container="$(docker create "$OCR_IMAGE")"
-          docker cp "${container}:/ocr" /tmp/ocr
-          docker rm "$container"
-          go version -m /tmp/ocr | tee /tmp/ocr.buildinfo
-          awk 'NR == 1 { exit ($2 == "go1.26.5" ? 0 : 1) }' /tmp/ocr.buildinfo
-          grep -F $'\tbuild\tCGO_ENABLED=0' /tmp/ocr.buildinfo
-          grep -F $'\tbuild\tGOOS=linux' /tmp/ocr.buildinfo
-          grep -F $'\tbuild\tGOARCH=amd64' /tmp/ocr.buildinfo
-          grep -F $'\tdep\tgolang.org/x/crypto\tv0.52.0\t' /tmp/ocr.buildinfo
+          echo "fx_publish=${REGISTRY}/fx-publish@${{ steps.build_fx_publish.outputs.digest }}" >> "$GITHUB_OUTPUT"
 
       - name: Verify built fx-publish runtime
-        if: inputs.target == 'fx-publish'
         env:
           FX_PUBLISH_IMAGE: ${{ steps.immutable_images.outputs.fx_publish }}
         run: |
@@ -150,19 +102,7 @@ jobs:
           grep -F $'\tbuild\tGOARCH=amd64' /tmp/fx-publish.buildinfo
           grep -F $'\tdep\tgolang.org/x/crypto\tv0.52.0\t' /tmp/fx-publish.buildinfo
 
-      - name: Deploy ocr through canonical service-shape script
-        if: inputs.target == 'ocr'
-        env:
-          IMAGE: ${{ steps.immutable_images.outputs.ocr }}
-          PROJECT: ${{ env.PROJECT_ID }}
-          REGION: ${{ env.REGION }}
-          SERVICE: ${{ env.OCR_SERVICE }}
-          GCLOUD: gcloud
-          DEPLOY_TRACE_ID: deploy-${{ github.run_id }}-${{ github.run_attempt }}
-        run: bootstrap/deploy-ocr.sh
-
       - name: Update dormant fx-publish job image + Grafana OTLP contract
-        if: inputs.target == 'fx-publish'
         env:
           IMAGE: ${{ steps.immutable_images.outputs.fx_publish }}
           PROJECT: ${{ env.PROJECT_ID }}
