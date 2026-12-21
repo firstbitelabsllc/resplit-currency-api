@@ -2,7 +2,7 @@
 
 Daily FX rates for **166 fiat currencies** (per live `meta.json`), served as precomputed static JSON on Cloudflare Pages with a dedicated Cloudflare Worker for canonical `quote`, `history`, and `coverage` endpoints.
 
-Forked from [fawazahmed0/exchange-api](https://github.com/fawazahmed0/exchange-api) under the [existing license](LICENSE) and adapted for [Resplit](https://apps.apple.com/app/resplit/id6504840449).
+Forked from [fawazahmed0/exchange-api](https://github.com/fawazahmed0/exchange-api) under the [existing license](LICENSE) and adapted for [Resplit](https://apps.apple.com/us/app/resplit-receipt-splitter/id6466376742).
 
 > **Repository status:** Active development and the live scheduled FX publisher now run from the Resplit monorepo (`services/currency`). The stale OCR, sideload, and App Attest service copies were removed from this public `HEAD` (preserved in git history) so this repository stays focused on the public FX static spine, Go FX publisher (`cmd/fx-publish`, `internal/fx`), Worker (`worker/`), and [OpenAPI spec](openapi/openapi.yaml).
 
