@@ -1,10 +1,10 @@
-import { test } from 'node:test'
-import assert from 'node:assert/strict'
-import { handleRequest } from '../worker/src/index.mjs'
+const test = require('node:test')
+const assert = require('node:assert/strict')
 
 const url = 'https://fx.resplit.app/health'
 
 async function health(method, env) {
+  const { handleRequest } = await import('../worker/src/index.mjs')
   return handleRequest(new Request(url, { method }), env)
 }
 

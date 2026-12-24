@@ -12,8 +12,11 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"strings"
 	"time"
 )
+
+const maxRequestIDLength = 96
 
 // HeaderRequestID is the canonical request-id header echoed back to callers.
 const HeaderRequestID = "X-Request-Id"
@@ -89,8 +92,8 @@ func Middleware(base *slog.Logger) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
 
-			reqID := r.Header.Get(HeaderRequestID)
-			if reqID == "" {
+			reqID := strings.TrimSpace(r.Header.Get(HeaderRequestID))
+			if !isValidRequestID(reqID) {
 				reqID = newRequestID()
 			}
 			w.Header().Set(HeaderRequestID, reqID)
@@ -132,19 +135,36 @@ func Middleware(base *slog.Logger) func(http.Handler) http.Handler {
 	}
 }
 
-// traceID extracts the Cloud Trace id (the portion before '/') from the
+// traceID extracts the Cloud Trace id (the portion before '/' or ';') from the
 // X-Cloud-Trace-Context header.
 func traceID(r *http.Request) string {
-	raw := r.Header.Get(headerCloudTrace)
+	raw := strings.TrimSpace(r.Header.Get(headerCloudTrace))
 	if raw == "" {
 		return ""
 	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '/' {
-			return raw[:i]
-		}
+	if idx := strings.IndexAny(raw, "/;"); idx >= 0 {
+		return strings.TrimSpace(raw[:idx])
 	}
 	return raw
+}
+
+// isValidRequestID mirrors worker/src/request-id.mjs: 1..96 ASCII characters
+// from [A-Za-z0-9._:-], rejecting whitespace, control chars, and path chars.
+func isValidRequestID(value string) bool {
+	if len(value) == 0 || len(value) > maxRequestIDLength {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == ':' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func newRequestID() string {
@@ -164,6 +184,9 @@ type statusWriter struct {
 }
 
 func (w *statusWriter) WriteHeader(code int) {
+	if w.wrote {
+		return
+	}
 	w.status = code
 	w.wrote = true
 	w.ResponseWriter.WriteHeader(code)

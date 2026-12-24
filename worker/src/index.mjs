@@ -296,10 +296,10 @@ async function handleCoverage(request, env) {
   const rawFrom = url.searchParams.get('from') ?? 'AED'
   const rawTo = url.searchParams.get('to') ?? 'USD'
   const rawAnchorDate = url.searchParams.get('anchorDate') ?? undefined
-  const daysParam = url.searchParams.get('days')
-  // Treat a missing OR empty `days` param as the default window. Without this,
-  // `?days=` (empty string) coerces to 0 and clampDays silently floors it to a
-  // 1-day window instead of the documented 30-day default. Non-empty invalid
+  const daysParam = url.searchParams.get('days')?.trim()
+  // Treat a missing, empty, or whitespace-only `days` param as the default window.
+  // Without this, `?days=` or `?days=%20` coerces to 0 and clampDays silently floors
+  // it to a 1-day window instead of the documented 30-day default. Non-empty invalid
   // values (e.g. `abc`, `5.5`) still flow through to clampDays, which 400s them.
   const rawDays = daysParam ? Number(daysParam) : 30
 
