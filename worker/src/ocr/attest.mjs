@@ -63,46 +63,115 @@ export const eq = (a, b) => {
 
 // ---- minimal CBOR decoder (App Attest subset) -------------------------------
 
+const MAX_CBOR_DEPTH = 32
+const FORBIDDEN_CBOR_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
 export function decodeCbor(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
+    throw new AttestError('CBOR_BAD', 'empty or non-byte cbor input')
+  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   let pos = 0
+  const requireBytes = (count) => {
+    if (!Number.isSafeInteger(count) || count < 0 || pos + count > bytes.byteLength) {
+      throw new AttestError('CBOR_BAD', 'truncated cbor input')
+    }
+  }
   const readArg = (info) => {
     if (info < 24) return info
-    if (info === 24) return view.getUint8(pos++)
-    if (info === 25) { const v = view.getUint16(pos); pos += 2; return v }
-    if (info === 26) { const v = view.getUint32(pos); pos += 4; return v }
-    if (info === 27) { const hi = view.getUint32(pos); const lo = view.getUint32(pos + 4); pos += 8; return hi * 2 ** 32 + lo }
+    if (info === 24) { requireBytes(1); return view.getUint8(pos++) }
+    if (info === 25) { requireBytes(2); const v = view.getUint16(pos); pos += 2; return v }
+    if (info === 26) { requireBytes(4); const v = view.getUint32(pos); pos += 4; return v }
+    if (info === 27) {
+      requireBytes(8)
+      const hi = view.getUint32(pos)
+      const lo = view.getUint32(pos + 4)
+      pos += 8
+      const value = hi * 2 ** 32 + lo
+      if (!Number.isSafeInteger(value)) {
+        throw new AttestError('CBOR_BAD', 'cbor integer exceeds safe range')
+      }
+      return value
+    }
     throw new AttestError('CBOR_BAD', `unsupported cbor arg ${info}`)
   }
-  const read = () => {
+  const read = (depth) => {
+    if (depth > MAX_CBOR_DEPTH) {
+      throw new AttestError('CBOR_BAD', 'cbor nesting exceeds depth limit')
+    }
+    requireBytes(1)
     const b = view.getUint8(pos++)
     const major = b >> 5
     const info = b & 0x1f
     switch (major) {
     case 0: return readArg(info)
     case 1: return -1 - readArg(info)
-    case 2: { const len = readArg(info); const out = bytes.subarray(pos, pos + len); pos += len; return out }
-    case 3: { const len = readArg(info); const out = new TextDecoder().decode(bytes.subarray(pos, pos + len)); pos += len; return out }
-    case 4: { const len = readArg(info); const arr = []; for (let i = 0; i < len; i++) arr.push(read()); return arr }
-    case 5: { const len = readArg(info); const map = {}; for (let i = 0; i < len; i++) { const k = read(); map[k] = read() } return map }
+    case 2: {
+      const len = readArg(info)
+      requireBytes(len)
+      const out = bytes.subarray(pos, pos + len)
+      pos += len
+      return out
+    }
+    case 3: {
+      const len = readArg(info)
+      requireBytes(len)
+      const out = new TextDecoder().decode(bytes.subarray(pos, pos + len))
+      pos += len
+      return out
+    }
+    case 4: {
+      const len = readArg(info)
+      if (len > bytes.byteLength - pos) {
+        throw new AttestError('CBOR_BAD', 'cbor array length exceeds remaining input')
+      }
+      const arr = []
+      for (let i = 0; i < len; i++) arr.push(read(depth + 1))
+      return arr
+    }
+    case 5: {
+      const len = readArg(info)
+      if (len * 2 > bytes.byteLength - pos) {
+        throw new AttestError('CBOR_BAD', 'cbor map length exceeds remaining input')
+      }
+      const map = Object.create(null)
+      for (let i = 0; i < len; i++) {
+        const k = read(depth + 1)
+        const v = read(depth + 1)
+        const keyStr = String(k)
+        if (FORBIDDEN_CBOR_MAP_KEYS.has(keyStr)) {
+          throw new AttestError('CBOR_BAD', 'forbidden cbor map key')
+        }
+        map[k] = v
+      }
+      return map
+    }
     case 7: return readArg(info)
     default: throw new AttestError('CBOR_BAD', `unsupported cbor major ${major}`)
     }
   }
-  return read()
+  return read(0)
 }
 
 // ---- authenticatorData parsing (WebAuthn layout) ----------------------------
 
 export function parseAuthData(authData) {
-  if (authData.length < 37) throw new AttestError('AUTHDATA_SHORT', 'authData too short')
+  if (!(authData instanceof Uint8Array) || authData.length < 37) {
+    throw new AttestError('AUTHDATA_SHORT', 'authData too short')
+  }
   const rpIdHash = authData.subarray(0, 32)
   const flags = authData[32]
   const signCount = new DataView(authData.buffer, authData.byteOffset + 33, 4).getUint32(0)
   let rest = { rpIdHash, flags, signCount }
   if (authData.length > 37) {
+    if (authData.length < 55) {
+      throw new AttestError('AUTHDATA_SHORT', 'attested credential data header truncated')
+    }
     const aaguid = authData.subarray(37, 53)
     const credIdLen = new DataView(authData.buffer, authData.byteOffset + 53, 2).getUint16(0)
+    if (55 + credIdLen > authData.length) {
+      throw new AttestError('AUTHDATA_SHORT', 'credentialId length exceeds authData')
+    }
     const credentialId = authData.subarray(55, 55 + credIdLen)
     const publicKeyCose = authData.subarray(55 + credIdLen)
     rest = { ...rest, aaguid, credentialId, publicKeyCose }
