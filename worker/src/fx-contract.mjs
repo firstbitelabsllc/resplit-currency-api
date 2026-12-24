@@ -4,7 +4,7 @@ import {
 } from './date-utils.mjs'
 
 const DEFAULT_ASSET_BASE_URL = 'https://resplit-currency-api.pages.dev'
-const DAY_MS = 86_400_000
+export const DAY_MS = 86_400_000
 
 export const MAX_FX_HISTORY_RANGE_DAYS = 366
 
@@ -251,9 +251,11 @@ export async function buildFxHistoryResponse({
   const manifest = await fetchJson(`${baseUrl}/archive-manifest.min.json`, fetchImpl)
   assertManifestSupportsCurrencyCodes(manifest, fromCode, toCode)
   const requestedDates = enumerateDates(normalizedStart, normalizedEnd)
-  const availableDates = manifest.availableDates.filter(
-    dateValue => dateValue >= normalizedStart && dateValue <= normalizedEnd
-  )
+  const availableDates = [...new Set(
+    manifest.availableDates.filter(
+      dateValue => dateValue >= normalizedStart && dateValue <= normalizedEnd
+    )
+  )].sort((lhs, rhs) => lhs.localeCompare(rhs))
   const years = [...new Set(availableDates.map(dateValue => dateValue.slice(0, 4)))]
   const yearPayloads = await Promise.all(
     years.map(year => fetchJson(`${baseUrl}/archive-years/${year}.min.json`, fetchImpl))
@@ -469,7 +471,7 @@ function enumerateDates(start, end) {
 
   while (cursor <= endDate) {
     dates.push(cursor.toISOString().slice(0, 10))
-    cursor = new Date(cursor.getTime() + 24 * 60 * 60 * 1000)
+    cursor = new Date(cursor.getTime() + DAY_MS)
   }
 
   return dates
@@ -490,7 +492,7 @@ function assertHistoryRangeWithinLimit(start, end) {
  * @param {string} value
  * @returns {string}
  */
-function normalizeCurrencyCode(value) {
+export function normalizeCurrencyCode(value) {
   const normalized = value.trim().toUpperCase()
   if (!/^[A-Z]{3}$/.test(normalized)) {
     throw new Error(`Invalid currency code: ${value}`)
@@ -559,7 +561,7 @@ function computeRangeGapCount(availableDates) {
     if (!previous || !current) continue
     const previousDate = new Date(`${previous}T00:00:00Z`)
     const currentDate = new Date(`${current}T00:00:00Z`)
-    const diffDays = Math.round((currentDate.getTime() - previousDate.getTime()) / 86_400_000)
+    const diffDays = Math.round((currentDate.getTime() - previousDate.getTime()) / DAY_MS)
     if (diffDays > 1) {
       gapCount += diffDays - 1
     }

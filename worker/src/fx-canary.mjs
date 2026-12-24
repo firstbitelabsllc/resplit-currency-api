@@ -102,6 +102,28 @@ export async function runFxCanary({
   }
 }
 
+const TEXT_ENCODER = new TextEncoder()
+
+/**
+ * Constant-time UTF-8 string equality check for bearer secrets.
+ *
+ * @param {string} left
+ * @param {string} right
+ * @returns {boolean}
+ */
+function constantTimeEqual(left, right) {
+  const leftBytes = TEXT_ENCODER.encode(left)
+  const rightBytes = TEXT_ENCODER.encode(right)
+  const maxLen = Math.max(leftBytes.length, rightBytes.length)
+  let diff = leftBytes.length ^ rightBytes.length
+
+  for (let index = 0; index < maxLen; index += 1) {
+    diff |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0)
+  }
+
+  return diff === 0
+}
+
 /**
  * @param {Request} request
  * @param {{ CRON_SECRET?: string }} env
@@ -111,5 +133,7 @@ export function isAuthorizedCronRequest(request, env) {
   if (!secret) return false
 
   const authorization = request.headers.get('authorization')
-  return authorization === `Bearer ${secret}`
+  if (!authorization) return false
+
+  return constantTimeEqual(authorization, `Bearer ${secret}`)
 }

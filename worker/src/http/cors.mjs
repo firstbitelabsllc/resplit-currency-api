@@ -5,11 +5,6 @@
 // feature that no longer exists.
 import { CORRELATION_EXPOSE_HEADERS, requestCorrelationHeaders } from '../request-id.mjs'
 
-const ALLOWED_ORIGINS = new Set([
-  'https://resplit.app',
-  'https://staging.resplit.app',
-])
-
 export const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
