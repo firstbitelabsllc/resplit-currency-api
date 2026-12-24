@@ -67,15 +67,18 @@ export function resolveAzureFetchTimeoutMs(value) {
   return timeoutMs
 }
 
+const OPERATION_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/
+
 /**
- * Run one Azure transport call under its own deadline. Fetch failures stay
- * data-shaped so every OCR route can preserve its existing provider_error
- * envelope instead of falling into an unclassified route exception.
+ * Run one Azure transport call under its own deadline. Keep the timeout active
+ * until the caller invokes `cleanup()` after reading the response body so a
+ * stalled body read still times out deterministically. Redirects are disabled
+ * so the subscription key header is never forwarded to another origin.
  *
  * @param {string} url
  * @param {RequestInit} init
  * @param {{ AZURE_OCR_FETCH_TIMEOUT_MS?: string | number }} env
- * @returns {Promise<{ response: Response | null, failure: { httpStatus: number, errorBody: string, failureCode: string } | null }>}
+ * @returns {Promise<{ response: Response | null, signal: AbortSignal, cleanup: () => void, failure: { httpStatus: number, errorBody: string, failureCode: string } | null }>}
  */
 async function fetchAzure(url, init, env) {
   const controller = new AbortController()
@@ -83,22 +86,28 @@ async function fetchAzure(url, init, env) {
     () => controller.abort('azure_timeout'),
     resolveAzureFetchTimeoutMs(env.AZURE_OCR_FETCH_TIMEOUT_MS),
   )
+  const cleanup = () => clearTimeout(timeout)
 
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal })
-    return { response, failure: null }
+    const response = await fetch(url, {
+      ...init,
+      redirect: 'manual',
+      signal: controller.signal,
+    })
+    return { response, signal: controller.signal, cleanup, failure: null }
   } catch {
+    cleanup()
     const timedOut = controller.signal.aborted
     return {
       response: null,
+      signal: controller.signal,
+      cleanup,
       failure: {
         httpStatus: timedOut ? 504 : 502,
         errorBody: timedOut ? 'azure_timeout' : 'azure_transport_error',
         failureCode: timedOut ? 'transport_timeout' : 'transport_error',
       },
     }
-  } finally {
-    clearTimeout(timeout)
   }
 }
 
@@ -119,18 +128,29 @@ const resultUrl = (endpoint, operationId, { modelId = RECEIPT_MODEL_ID } = {}) =
  * @param {Headers} headers
  * @returns {string | null}
  */
-function extractOperationId(headers) {
+function validOperationId(candidate) {
+  if (typeof candidate !== 'string') return null
+  const trimmed = candidate.trim()
+  return OPERATION_ID_PATTERN.test(trimmed) ? trimmed : null
+}
+
+function extractOperationId(headers, endpoint, modelId = RECEIPT_MODEL_ID) {
   const loc = headers.get('operation-location') || headers.get('Operation-Location')
   if (loc) {
     try {
-      const path = new URL(loc).pathname
-      const seg = path.split('/').filter(Boolean).pop()
-      if (seg) return seg
+      const parsed = new URL(loc)
+      const expectedOrigin = new URL(endpoint).origin
+      const expectedPrefix = `/documentintelligence/documentModels/${modelId}/analyzeResults/`
+      if (parsed.origin === expectedOrigin && parsed.pathname.startsWith(expectedPrefix)) {
+        const remainder = parsed.pathname.slice(expectedPrefix.length)
+        const valid = validOperationId(remainder)
+        if (valid) return valid
+      }
     } catch {
       // fall through to apim-request-id
     }
   }
-  return headers.get('apim-request-id')
+  return validOperationId(headers.get('apim-request-id'))
 }
 
 /**
@@ -144,7 +164,7 @@ function extractOperationId(headers) {
  */
 async function submitAnalyze(imageBytes, contentType, env, options = {}) {
   const { endpoint, key } = readConfig(env)
-  const { response: res, failure } = await fetchAzure(analyzeUrl(endpoint, options), {
+  const { response: res, cleanup, failure } = await fetchAzure(analyzeUrl(endpoint, options), {
     method: 'POST',
     headers: {
       'Ocp-Apim-Subscription-Key': key,
@@ -157,15 +177,24 @@ async function submitAnalyze(imageBytes, contentType, env, options = {}) {
     return { ok: false, httpStatus: failure.httpStatus, operationId: null, errorBody: failure.errorBody, failureCode: failure.failureCode }
   }
 
-  if (res.status === 202 || res.status === 200) {
-    return { ok: true, httpStatus: res.status, operationId: extractOperationId(res.headers), errorBody: null }
-  }
-  let errorBody = ''
-  let failureCode = httpFailureCode(res.status)
   try {
-    errorBody = await res.text()
-  } catch { /* The HTTP status still supplies the closed provider code. */ }
-  return { ok: false, httpStatus: res.status, operationId: null, errorBody: errorBody.slice(0, 500), failureCode }
+    if (res.status === 202 || res.status === 200) {
+      return {
+        ok: true,
+        httpStatus: res.status,
+        operationId: extractOperationId(res.headers, endpoint, options.modelId),
+        errorBody: null,
+      }
+    }
+    let errorBody = ''
+    let failureCode = httpFailureCode(res.status)
+    try {
+      errorBody = await res.text()
+    } catch { /* The HTTP status still supplies the closed provider code. */ }
+    return { ok: false, httpStatus: res.status, operationId: null, errorBody: errorBody.slice(0, 500), failureCode }
+  } finally {
+    cleanup()
+  }
 }
 
 export async function submitReceiptAnalyze(imageBytes, contentType, env) {
@@ -189,7 +218,7 @@ export async function submitLayoutKeyValueAnalyze(imageBytes, contentType, env) 
  */
 async function getAnalyzeResult(operationId, env, options = {}) {
   const { endpoint, key } = readConfig(env)
-  const { response: res, failure } = await fetchAzure(resultUrl(endpoint, operationId, options), {
+  const { response: res, signal, cleanup, failure } = await fetchAzure(resultUrl(endpoint, operationId, options), {
     method: 'GET',
     headers: { 'Ocp-Apim-Subscription-Key': key },
   }, env)
@@ -205,33 +234,37 @@ async function getAnalyzeResult(operationId, env, options = {}) {
     }
   }
 
-  if (res.status !== 200) {
-    let errorBody = ''
-    let failureCode = httpFailureCode(res.status)
-    try {
-      errorBody = await res.text()
-    } catch { /* The HTTP status still supplies the closed provider code. */ }
-    return { ok: false, httpStatus: res.status, status: null, body: null, errorBody: errorBody.slice(0, 500), failureCode }
-  }
-
-  let body
   try {
-    body = await res.json()
-  } catch (error) {
-    return {
-      ok: false,
-      httpStatus: 200,
-      status: null,
-      body: null,
-      errorBody: null,
-      failureCode: bodyFailureCode(error),
+    if (res.status !== 200) {
+      let errorBody = ''
+      let failureCode = httpFailureCode(res.status)
+      try {
+        errorBody = await res.text()
+      } catch { /* The HTTP status still supplies the closed provider code. */ }
+      return { ok: false, httpStatus: res.status, status: null, body: null, errorBody: errorBody.slice(0, 500), failureCode }
     }
+
+    let body
+    try {
+      body = await res.json()
+    } catch (error) {
+      return {
+        ok: false,
+        httpStatus: 200,
+        status: null,
+        body: null,
+        errorBody: null,
+        failureCode: bodyFailureCode(error, signal),
+      }
+    }
+    const status = body && typeof body === 'object' && !Array.isArray(body) ? body.status : null
+    if (!['notStarted', 'running', 'succeeded', 'failed'].includes(status)) {
+      return { ok: false, httpStatus: 200, status: null, body: null, errorBody: null, failureCode: 'malformed_output' }
+    }
+    return { ok: true, httpStatus: 200, status, body, errorBody: null, failureCode: null }
+  } finally {
+    cleanup()
   }
-  const status = body && typeof body === 'object' && !Array.isArray(body) ? body.status : null
-  if (!['notStarted', 'running', 'succeeded', 'failed'].includes(status)) {
-    return { ok: false, httpStatus: 200, status: null, body: null, errorBody: null, failureCode: 'malformed_output' }
-  }
-  return { ok: true, httpStatus: 200, status, body, errorBody: null, failureCode: null }
 }
 
 export async function getReceiptAnalyzeResult(operationId, env) {

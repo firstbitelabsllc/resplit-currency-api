@@ -3,6 +3,7 @@ package fx
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 )
 
@@ -55,7 +56,7 @@ func Reconcile(snaps []SourceSnapshot, minAgree int) (rates map[string]float64, 
 	valuesByCurrency := make(map[string][]float64)
 	for _, snap := range snaps {
 		for code, v := range snap.Rates {
-			if v <= 0 {
+			if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
 				// Corrupt/missing value from this source; it simply doesn't
 				// vote for this currency.
 				continue
@@ -157,5 +158,5 @@ func median(vals []float64) float64 {
 	if n%2 == 1 {
 		return sorted[mid]
 	}
-	return (sorted[mid-1] + sorted[mid]) / 2
+	return sorted[mid-1] + (sorted[mid]-sorted[mid-1])/2
 }

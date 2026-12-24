@@ -9,6 +9,7 @@ package fx
 import (
 	"errors"
 	"fmt"
+	"math"
 )
 
 // ErrUnknownCurrency is returned when a requested currency code is not present
@@ -45,12 +46,20 @@ func CrossRate(rates map[string]float64, from, to string) (float64, error) {
 		return 0, fmt.Errorf("%w: %q (target)", ErrUnknownCurrency, to)
 	}
 
-	if fromRate <= 0 {
+	if !validRate(fromRate) {
 		return 0, fmt.Errorf("fx: invalid base rate %g for %q", fromRate, from)
 	}
-	if toRate <= 0 {
+	if !validRate(toRate) {
 		return 0, fmt.Errorf("fx: invalid base rate %g for %q", toRate, to)
 	}
 
-	return toRate / fromRate, nil
+	rate := toRate / fromRate
+	if !validRate(rate) {
+		return 0, fmt.Errorf("fx: invalid cross rate %g for %q->%q", rate, from, to)
+	}
+	return rate, nil
+}
+
+func validRate(rate float64) bool {
+	return rate > 0 && !math.IsNaN(rate) && !math.IsInf(rate, 0)
 }

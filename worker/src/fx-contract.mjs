@@ -7,6 +7,11 @@ const DEFAULT_ASSET_BASE_URL = 'https://resplit-currency-api.pages.dev'
 export const DAY_MS = 86_400_000
 
 export const MAX_FX_HISTORY_RANGE_DAYS = 366
+export const DEFAULT_FX_FETCH_TIMEOUT_MS = 10_000
+export const MAX_FX_JSON_BYTES = 10 * 1024 * 1024
+
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
 
 /**
  * @typedef {typeof fetch} FetchLike
@@ -419,14 +424,77 @@ async function fetchLatestQuoteResponse({
  * @param {FetchLike} fetchImpl
  * @returns {Promise<T>}
  */
-async function fetchJson(url, fetchImpl) {
+async function fetchJson(
+  url,
+  fetchImpl,
+  { timeoutMs = DEFAULT_FX_FETCH_TIMEOUT_MS, maxBytes = MAX_FX_JSON_BYTES } = {}
+) {
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : DEFAULT_FX_FETCH_TIMEOUT_MS
+  const effectiveMaxBytes = Number.isSafeInteger(maxBytes) && maxBytes > 0
+    ? maxBytes
+    : MAX_FX_JSON_BYTES
+
   const response = await fetchImpl(url, {
     method: 'GET',
     cache: 'no-store',
+    signal: AbortSignal.timeout(effectiveTimeoutMs),
   })
 
   if (!response.ok) {
     throw new Error(`Fetch failed: ${response.status} ${url}`)
+  }
+
+  const contentLength = response.headers?.get?.('content-length')
+  if (contentLength !== null && contentLength !== undefined) {
+    const trimmedLength = String(contentLength).trim()
+    if (/^\d+$/.test(trimmedLength) && BigInt(trimmedLength) > BigInt(effectiveMaxBytes)) {
+      throw new Error(`Fetch payload too large: ${trimmedLength} bytes > ${effectiveMaxBytes} (${url})`)
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader()
+    const chunks = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const chunk = value instanceof Uint8Array
+          ? value
+          : new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength)
+        total += chunk.byteLength
+        if (total > effectiveMaxBytes) {
+          try {
+            await reader.cancel('fx_payload_too_large')
+          } catch {
+            // Best-effort cancellation; still reject deterministically.
+          }
+          throw new Error(`Fetch payload too large: ${total} bytes > ${effectiveMaxBytes} (${url})`)
+        }
+        chunks.push(chunk)
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    const bytes = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return /** @type {T} */ (JSON.parse(textDecoder.decode(bytes)))
+  }
+
+  if (typeof response.text === 'function') {
+    const text = await response.text()
+    const byteLength = textEncoder.encode(text).byteLength
+    if (byteLength > effectiveMaxBytes) {
+      throw new Error(`Fetch payload too large: ${byteLength} bytes > ${effectiveMaxBytes} (${url})`)
+    }
+    return /** @type {T} */ (JSON.parse(text))
   }
 
   return /** @type {Promise<T>} */ (response.json())
@@ -439,24 +507,31 @@ async function fetchJson(url, fetchImpl) {
  * @returns {number | null}
  */
 function computeCrossRate(rates, from, to) {
+  if (!rates || typeof rates !== 'object') return null
   const fromKey = from.toLowerCase()
   const toKey = to.toLowerCase()
 
   if (fromKey === toKey) return 1
   if (fromKey === 'eur') {
+    if (!Object.hasOwn(rates, toKey)) return null
     const rate = rates[toKey]
     return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : null
   }
   if (toKey === 'eur') {
+    if (!Object.hasOwn(rates, fromKey)) return null
     const rate = rates[fromKey]
-    return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? 1 / rate : null
+    if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) return null
+    const inverse = 1 / rate
+    return Number.isFinite(inverse) && inverse > 0 ? inverse : null
   }
 
+  if (!Object.hasOwn(rates, fromKey) || !Object.hasOwn(rates, toKey)) return null
   const fromRate = rates[fromKey]
   const toRate = rates[toKey]
   if (typeof fromRate !== 'number' || !Number.isFinite(fromRate) || fromRate <= 0) return null
   if (typeof toRate !== 'number' || !Number.isFinite(toRate) || toRate <= 0) return null
-  return toRate / fromRate
+  const cross = toRate / fromRate
+  return Number.isFinite(cross) && cross > 0 ? cross : null
 }
 
 /**
@@ -493,6 +568,9 @@ function assertHistoryRangeWithinLimit(start, end) {
  * @returns {string}
  */
 export function normalizeCurrencyCode(value) {
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid currency code: ${value}`)
+  }
   const normalized = value.trim().toUpperCase()
   if (!/^[A-Z]{3}$/.test(normalized)) {
     throw new Error(`Invalid currency code: ${value}`)
